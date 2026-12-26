@@ -9,6 +9,8 @@ export type GeminiErrorCode =
   | 'INVALID_ARGUMENT'
   | 'UNAUTHORIZED'
   | 'PERMISSION_DENIED'
+  | 'MODEL_NOT_FOUND'
+  | 'ENDPOINT_NOT_FOUND'
   | 'NOT_FOUND'
   | 'RATE_LIMITED'
   | 'SERVER_ERROR'
@@ -58,19 +60,40 @@ const PAID_ONLY_MODELS = new Set([
   'lyria-3-clip-preview',
 ]);
 
-// Preferred free-tier text + structured-output models (checked against live Models API when testing).
+// Deprecated/retired model families MUST NEVER be auto-selected.
+const DEPRECATED_MODEL_PATTERN = /^(gemini-1\.0|gemini-1\.5|gemini-2\.0|gemini-pro(\b|-|$))/i;
+
+// Preferred accessible text + structured-output models ordered from fastest/newest Flash & Helium models.
 const PREFERRED_FREE_MODELS = [
-  'gemini-3.8-flash',
   'gemini-helium',
+  'gemini-3.8-flash',
+  'gemini-3.7-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash',
+  'gemini-3.5-flash-lite',
   'gemini-4-hydrogen',
+  'gemini-3.1-flash-lite',
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+];
+
+// Vertex AI Express Mode (AQ.* keys) publishes standard Gemini Flash models via aiplatform.googleapis.com.
+const VERTEX_EXPRESS_PREFERRED_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-3.5-flash',
   'gemini-3.5-flash-lite',
 ];
 
+const IS_SERVERLESS_RUNTIME = Boolean(
+  process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME
+);
+
 export const DEFAULT_GEMINI_MODEL = 'gemini-helium';
-const DEFAULT_TIMEOUT_MS = 45_000;
-const CONNECTION_TEST_TIMEOUT_MS = 12_000;
-const MAX_TRANSIENT_RETRIES = 2;
-const MIN_REQUEST_GAP_MS = 800;
+const DEFAULT_TIMEOUT_MS = IS_SERVERLESS_RUNTIME ? 24_000 : 45_000;
+const CONNECTION_TEST_TIMEOUT_MS = IS_SERVERLESS_RUNTIME ? 18_000 : 22_000;
+const MAX_TRANSIENT_RETRIES = IS_SERVERLESS_RUNTIME ? 1 : 2;
+const MIN_REQUEST_GAP_MS = IS_SERVERLESS_RUNTIME ? 100 : 400;
 
 let cachedClient: GoogleGenAI | null = null;
 let cachedKeyFingerprint = '';
@@ -79,6 +102,7 @@ const inFlightFingerprints = new Map<string, Promise<unknown>>();
 
 // Cached accessible model discovered strictly from live Models API (never faked)
 let discoveredFreeModel: string | null = null;
+let discoveredModelsList: string[] = [];
 let discoveredAt = 0;
 const MODEL_CACHE_TTL_MS = 10 * 60 * 1000;
 
@@ -108,6 +132,10 @@ export function hasInvalidModelEnv(): boolean {
   return Boolean(raw) && !isValidGeminiModelName(raw);
 }
 
+export function isVertexExpressKey(key = getRawApiKey()): boolean {
+  return /^AQ\./.test(key.trim());
+}
+
 export function getConfiguredModel(): string {
   const envModel = (process.env.GEMINI_MODEL || '').trim();
   if (envModel && isValidGeminiModelName(envModel)) {
@@ -116,11 +144,24 @@ export function getConfiguredModel(): string {
   if (discoveredFreeModel && Date.now() - discoveredAt < MODEL_CACHE_TTL_MS) {
     return discoveredFreeModel;
   }
+  if (isVertexExpressKey()) {
+    return VERTEX_EXPRESS_PREFERRED_MODELS[0];
+  }
   return DEFAULT_GEMINI_MODEL;
 }
 
 function normalizeModelName(name: string): string {
   return name.trim().replace(/^models\//i, '');
+}
+
+function isEligibleFallbackTextModel(name: string): boolean {
+  if (!/^gemini-/i.test(name)) return false;
+  if (PAID_ONLY_MODELS.has(name)) return false;
+  if (DEPRECATED_MODEL_PATTERN.test(name)) return false;
+  if (/image|tts|audio|live|transcribe|embedding|omni|veo|lyria|genie|decision|robotics|computer-use/i.test(name)) {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -155,15 +196,17 @@ export function getAiClient(): GoogleGenAI {
       code: 'MISSING_API_KEY',
       status: 503,
       message:
-        'Chưa cấu hình GEMINI_API_KEY trên máy chủ. Vui lòng thiết lập khóa Gemini API hợp lệ trong Settings > Secrets.',
+        'Chưa cấu hình GEMINI_API_KEY trên máy chủ. Vui lòng thiết lập biến môi trường GEMINI_API_KEY trên Netlify (Site configuration > Environment variables) hoặc trong Settings > Secrets.',
     });
   }
 
   const key = getRawApiKey();
-  const fp = getKeyFingerprint(key);
+  const vertexMode = isVertexExpressKey(key);
+  const fp = `${vertexMode ? 'vx' : 'dev'}:${getKeyFingerprint(key)}`;
   if (!cachedClient || cachedKeyFingerprint !== fp) {
     cachedClient = new GoogleGenAI({
       apiKey: key,
+      ...(vertexMode ? { vertexai: true } : {}),
       httpOptions: {
         headers: {
           'User-Agent': 'aistudio-build',
@@ -173,6 +216,7 @@ export function getAiClient(): GoogleGenAI {
     cachedKeyFingerprint = fp;
     // Reset model discovery whenever API key changes
     discoveredFreeModel = null;
+    discoveredModelsList = [];
     discoveredAt = 0;
   }
   return cachedClient;
@@ -318,7 +362,7 @@ export function classifyGeminiError(err: unknown, model = getConfiguredModel()):
       model,
       retryable: false,
       message:
-        `Khóa GEMINI_API_KEY chưa hợp lệ (HTTP 400 – API_KEY_INVALID). Vui lòng kiểm tra lại và cập nhật khóa hợp lệ trong Settings > Secrets.${invalidModelHint}`,
+        `Khóa GEMINI_API_KEY chưa hợp lệ (HTTP 400 – API_KEY_INVALID). Vui lòng kiểm tra lại và cập nhật biến môi trường GEMINI_API_KEY trên Netlify hoặc Settings > Secrets.${invalidModelHint}`,
     });
   }
 
@@ -343,7 +387,7 @@ export function classifyGeminiError(err: unknown, model = getConfiguredModel()):
       model,
       retryable: false,
       message:
-        'Lỗi xác thực Gemini API (HTTP 401). Vui lòng kiểm tra khóa GEMINI_API_KEY trong Settings > Secrets.',
+        'Lỗi xác thực Gemini API (HTTP 401). Vui lòng kiểm tra biến môi trường GEMINI_API_KEY trên Netlify hoặc Settings > Secrets.',
     });
   }
 
@@ -355,18 +399,18 @@ export function classifyGeminiError(err: unknown, model = getConfiguredModel()):
       model,
       retryable: false,
       message:
-        'API key hoặc dự án Google Cloud chưa có quyền truy cập Gemini API (HTTP 403 – PERMISSION_DENIED). Vui lòng kiểm tra quyền truy cập và cấu hình trong Settings > Secrets.',
+        'API key hoặc dự án Google Cloud chưa có quyền truy cập Gemini API (HTTP 403 – PERMISSION_DENIED). Vui lòng kiểm tra quyền truy cập của GEMINI_API_KEY trên Netlify hoặc Settings > Secrets.',
     });
   }
 
   if (parsed.status === 404 || parsed.apiStatus === 'NOT_FOUND') {
     return new GeminiServiceError({
-      code: 'NOT_FOUND',
+      code: 'MODEL_NOT_FOUND',
       status: 404,
       upstreamStatus: 404,
       model,
       retryable: false,
-      message: `Model "${model}" hoặc endpoint Gemini API không khả dụng với API key hiện tại (HTTP 404). Vui lòng kiểm tra biến GEMINI_MODEL hoặc quyền truy cập model.`,
+      message: `Model Gemini "${model}" không khả dụng với API Key hiện tại (HTTP 404 – MODEL_NOT_FOUND). Vui lòng kiểm tra danh sách model hỗ trợ hoặc cập nhật biến GEMINI_MODEL.`,
     });
   }
 
@@ -378,7 +422,7 @@ export function classifyGeminiError(err: unknown, model = getConfiguredModel()):
       model,
       retryable: false, // Do NOT repeatedly retry quota exhaustion
       message:
-        'Đã vượt hạn mức sử dụng Gemini API (HTTP 429 – RESOURCE_EXHAUSTED). Vui lòng chờ một lúc hoặc kiểm tra gói/hạn mức API key trong Settings > Secrets.',
+        'Đã vượt hạn mức sử dụng Gemini API (HTTP 429 – RESOURCE_EXHAUSTED). Vui lòng chờ một lúc hoặc kiểm tra gói/hạn mức của GEMINI_API_KEY.',
     });
   }
 
@@ -558,6 +602,240 @@ export interface GeminiConnectionTestResult {
 }
 
 /**
+ * Queries the live Gemini Models API and returns eligible non-deprecated, non-paid-only
+ * text models supporting generateContent, sorted by PREFERRED_FREE_MODELS priority.
+ */
+export async function discoverAvailableFlashModels(
+  ai: GoogleGenAI,
+  timeoutMs = CONNECTION_TEST_TIMEOUT_MS
+): Promise<string[]> {
+  if (discoveredModelsList.length > 0 && Date.now() - discoveredAt < MODEL_CACHE_TTL_MS) {
+    return discoveredModelsList;
+  }
+
+  if (isVertexExpressKey()) {
+    // Vertex AI Express Mode serves published Gemini Flash models directly via aiplatform.googleapis.com
+    // without requiring a separate project-scoped models.list call.
+    discoveredModelsList = [...VERTEX_EXPRESS_PREFERRED_MODELS];
+    discoveredAt = Date.now();
+    return discoveredModelsList;
+  }
+
+  const listPager = await withTimeout(ai.models.list({ config: { pageSize: 100 } }), timeoutMs);
+  const eligible: string[] = [];
+  for await (const m of listPager) {
+    if (!m?.name) continue;
+    const clean = normalizeModelName(m.name);
+    if (!isEligibleFallbackTextModel(clean)) continue;
+    if (Array.isArray(m.supportedActions) && !m.supportedActions.includes('generateContent')) {
+      continue;
+    }
+    eligible.push(clean);
+    if (eligible.length >= 120) break;
+  }
+
+  const eligibleSet = new Set(eligible);
+  const ordered: string[] = [];
+
+  for (const pref of PREFERRED_FREE_MODELS) {
+    if (eligibleSet.has(pref)) {
+      ordered.push(pref);
+    }
+  }
+  // Include any other non-deprecated Flash models returned by the key
+  for (const name of eligible) {
+    if (/flash|helium|hydrogen/i.test(name) && !ordered.includes(name)) {
+      ordered.push(name);
+    }
+  }
+  // Include remaining eligible Gemini text models if no flash matched
+  for (const name of eligible) {
+    if (!ordered.includes(name)) {
+      ordered.push(name);
+    }
+  }
+
+  discoveredModelsList = ordered;
+  discoveredAt = Date.now();
+  return ordered;
+}
+
+function isModel404Error(err: GeminiServiceError): boolean {
+  return err.code === 'MODEL_NOT_FOUND' || err.code === 'NOT_FOUND' || err.status === 404;
+}
+
+/**
+ * Only gemini-helium and gemini-3.5-flash-lite support thinking_level: 'minimal'.
+ * Gemini 4 / other Gemini 3 models accept 'low' | 'medium' | 'high'; Gemini 2.5 models omit thinking_level.
+ */
+function buildThinkingGenerationConfig(
+  model: string,
+  requested?: 'minimal' | 'low' | 'medium' | 'high'
+): { thinking_level: 'minimal' | 'low' | 'medium' | 'high' } | undefined {
+  const lower = model.toLowerCase();
+  if (lower.startsWith('gemini-2.5')) {
+    return undefined;
+  }
+  const supportsMinimal =
+    lower === 'gemini-helium' || lower.startsWith('gemini-3.5-flash-lite');
+  if (requested === 'minimal') {
+    return { thinking_level: supportsMinimal ? 'minimal' : 'low' };
+  }
+  if (requested) {
+    return { thinking_level: requested };
+  }
+  return { thinking_level: supportsMinimal ? 'minimal' : 'low' };
+}
+
+async function runStructuredAttempt(
+  ai: GoogleGenAI,
+  model: string,
+  params: GeminiStructuredCallParams
+): Promise<string> {
+  const effectiveTimeoutMs = Math.min(
+    params.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    IS_SERVERLESS_RUNTIME ? 24_000 : 60_000
+  );
+
+  // Vertex AI Express Mode (AQ.* keys) routes via aiplatform generateContent directly.
+  if (isVertexExpressKey()) {
+    const genRes = await executeWithRetry(
+      `${params.operationName}:vertexGenerateContent`,
+      model,
+      () =>
+        ai.models.generateContent({
+          model,
+          contents: params.input,
+          config: {
+            systemInstruction: params.systemInstruction,
+            responseMimeType: 'application/json',
+            responseJsonSchema: params.schema,
+          },
+        }),
+      { timeoutMs: effectiveTimeoutMs, maxRetries: 1 }
+    );
+    return genRes.text || '';
+  }
+
+  const generationConfig = buildThinkingGenerationConfig(model, params.thinkingLevel);
+  try {
+    const interaction = await executeWithRetry(
+      params.operationName,
+      model,
+      () =>
+        ai.interactions.create({
+          model,
+          input: params.input,
+          system_instruction: params.systemInstruction,
+          store: false,
+          ...(generationConfig ? { generation_config: generationConfig } : {}),
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: params.schema,
+          },
+        }),
+      { timeoutMs: effectiveTimeoutMs }
+    );
+    return interaction.output_text || '';
+  } catch (err) {
+    const classified = classifyGeminiError(err, model);
+    // If Interactions API returns 404 on an external key for a valid generateContent Flash model,
+    // cleanly try generateContent with structured JSON schema before moving to the next model.
+    if (isModel404Error(classified)) {
+      const genRes = await executeWithRetry(
+        `${params.operationName}:generateContent`,
+        model,
+        () =>
+          ai.models.generateContent({
+            model,
+            contents: params.input,
+            config: {
+              systemInstruction: params.systemInstruction,
+              responseMimeType: 'application/json',
+              responseJsonSchema: params.schema,
+            },
+          }),
+        { timeoutMs: effectiveTimeoutMs, maxRetries: 1 }
+      );
+      return genRes.text || '';
+    }
+    throw classified;
+  }
+}
+
+async function runPlainTextAttempt(
+  ai: GoogleGenAI,
+  model: string,
+  params: {
+    operationName: string;
+    input: string;
+    systemInstruction: string;
+    thinkingLevel?: 'minimal' | 'low' | 'medium' | 'high';
+    timeoutMs?: number;
+  }
+): Promise<string> {
+  const effectiveTimeoutMs = Math.min(
+    params.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    IS_SERVERLESS_RUNTIME ? 24_000 : 60_000
+  );
+
+  if (isVertexExpressKey()) {
+    const genRes = await executeWithRetry(
+      `${params.operationName}:vertexGenerateContent`,
+      model,
+      () =>
+        ai.models.generateContent({
+          model,
+          contents: params.input,
+          config: {
+            systemInstruction: params.systemInstruction,
+          },
+        }),
+      { timeoutMs: effectiveTimeoutMs, maxRetries: 1 }
+    );
+    return (genRes.text || '').trim();
+  }
+
+  const generationConfig = buildThinkingGenerationConfig(model, params.thinkingLevel);
+  try {
+    const interaction = await executeWithRetry(
+      params.operationName,
+      model,
+      () =>
+        ai.interactions.create({
+          model,
+          input: params.input,
+          system_instruction: params.systemInstruction,
+          store: false,
+          ...(generationConfig ? { generation_config: generationConfig } : {}),
+        }),
+      { timeoutMs: effectiveTimeoutMs }
+    );
+    return (interaction.output_text || '').trim();
+  } catch (err) {
+    const classified = classifyGeminiError(err, model);
+    if (isModel404Error(classified)) {
+      const genRes = await executeWithRetry(
+        `${params.operationName}:generateContent`,
+        model,
+        () =>
+          ai.models.generateContent({
+            model,
+            contents: params.input,
+            config: {
+              systemInstruction: params.systemInstruction,
+            },
+          }),
+        { timeoutMs: effectiveTimeoutMs, maxRetries: 1 }
+      );
+      return (genRes.text || '').trim();
+    }
+    throw classified;
+  }
+}
+
+/**
  * Performs a real Gemini Models API query and a minimal real text generation probe.
  * Never returns a fake success state and never leaks GEMINI_API_KEY.
  */
@@ -578,7 +856,7 @@ export async function testGeminiConnection(): Promise<GeminiConnectionTestResult
       errorCode: 'MISSING_API_KEY',
       errorStatus: 503,
       error:
-        'Chưa cấu hình GEMINI_API_KEY trên máy chủ. Vui lòng thêm API key hợp lệ trong Settings > Secrets.',
+        'Chưa cấu hình GEMINI_API_KEY trên máy chủ. Vui lòng thêm API key hợp lệ trong Settings > Secrets hoặc biến môi trường Netlify.',
       checkedAt,
     };
   }
@@ -610,33 +888,15 @@ export async function testGeminiConnection(): Promise<GeminiConnectionTestResult
     : 'default';
 
   try {
-    const listPager = await withTimeout(ai.models.list(), CONNECTION_TEST_TIMEOUT_MS);
-    const listedNames: string[] = [];
-    for await (const m of listPager) {
-      if (m?.name) {
-        const clean = normalizeModelName(m.name);
-        listedNames.push(clean);
-      }
-      if (listedNames.length >= 120) break;
-    }
+    // Force fresh discovery during explicit connection test
+    discoveredModelsList = [];
+    availableFreeModels = await discoverAvailableFlashModels(ai, CONNECTION_TEST_TIMEOUT_MS);
 
-    const listedSet = new Set(listedNames);
-    availableFreeModels = listedNames.filter(
-      (n) =>
-        /^gemini/i.test(n) &&
-        !PAID_ONLY_MODELS.has(n) &&
-        !/image|tts|audio|live|transcribe|embedding|omni|veo|lyria|genie|decision/i.test(n)
-    );
-
-    // Strictly honor explicit GEMINI_MODEL env var; otherwise pick best accessible free-tier model
-    if (!isModelExplicitlyConfigured()) {
-      const matched = PREFERRED_FREE_MODELS.find((m) => listedSet.has(m));
-      if (matched) {
-        modelToTest = matched;
-        discoveredFreeModel = matched;
-        discoveredAt = Date.now();
-        modelSource = 'models_api';
-      }
+    if (!isModelExplicitlyConfigured() && availableFreeModels.length > 0) {
+      modelToTest = availableFreeModels[0];
+      discoveredFreeModel = modelToTest;
+      discoveredAt = Date.now();
+      modelSource = 'models_api';
     }
   } catch (err) {
     const classified = classifyGeminiError(err, initialModel);
@@ -654,55 +914,78 @@ export async function testGeminiConnection(): Promise<GeminiConnectionTestResult
     };
   }
 
-  // Step 2: Send a minimal real request using Interactions API
-  try {
-    const interaction = await withTimeout(
-      ai.interactions.create({
-        model: modelToTest,
-        input: 'Trả lời ngắn gọn đúng 1 từ: OK',
-        store: false,
-        generation_config: {
-          thinking_level: modelToTest === 'gemini-helium' ? 'minimal' : 'low',
-        },
-      }),
-      CONNECTION_TEST_TIMEOUT_MS
-    );
+  // Step 2: Send a minimal real request, falling back across discovered models only on 404
+  const candidatesToTry = isModelExplicitlyConfigured()
+    ? [modelToTest]
+    : [modelToTest, ...availableFreeModels.filter((m) => m !== modelToTest)].slice(0, 3);
 
-    const preview = (interaction.output_text || '').trim().slice(0, 60);
-    if (!preview) {
-      throw new GeminiServiceError({
-        code: 'UNKNOWN_ERROR',
-        status: 502,
-        model: modelToTest,
-        message: 'Gemini API phản hồi nhưng không có nội dung văn bản trả về.',
-      });
+  let lastClassified: GeminiServiceError | null = null;
+  for (const candidate of candidatesToTry) {
+    try {
+      const preview = (
+        await runPlainTextAttempt(ai, candidate, {
+          operationName: 'test-connection',
+          input: 'Trả lời ngắn gọn đúng 1 từ: OK',
+          systemInstruction: 'Chỉ trả lời đúng 1 từ OK.',
+          thinkingLevel: candidate === 'gemini-helium' ? 'minimal' : 'low',
+          timeoutMs: CONNECTION_TEST_TIMEOUT_MS,
+        })
+      ).slice(0, 60);
+
+      if (!preview) {
+        throw new GeminiServiceError({
+          code: 'UNKNOWN_ERROR',
+          status: 502,
+          model: candidate,
+          message: 'Gemini API phản hồi nhưng không có nội dung văn bản trả về.',
+        });
+      }
+
+      if (!isModelExplicitlyConfigured()) {
+        discoveredFreeModel = candidate;
+        discoveredAt = Date.now();
+      }
+
+      return {
+        ok: true,
+        configured: true,
+        model: candidate,
+        modelSource,
+        latencyMs: Date.now() - startedAt,
+        responsePreview: preview,
+        availableFreeModels: availableFreeModels.slice(0, 12),
+        checkedAt,
+      };
+    } catch (err) {
+      const classified = classifyGeminiError(err, candidate);
+      lastClassified = classified;
+      if (!isModel404Error(classified)) {
+        break;
+      }
     }
-
-    return {
-      ok: true,
-      configured: true,
-      model: modelToTest,
-      modelSource,
-      latencyMs: Date.now() - startedAt,
-      responsePreview: preview,
-      availableFreeModels: availableFreeModels.slice(0, 12),
-      checkedAt,
-    };
-  } catch (err) {
-    const classified = classifyGeminiError(err, modelToTest);
-    return {
-      ok: false,
-      configured: true,
-      model: modelToTest,
-      modelSource,
-      latencyMs: Date.now() - startedAt,
-      availableFreeModels: availableFreeModels.slice(0, 12),
-      errorCode: classified.code,
-      errorStatus: classified.status,
-      error: classified.message,
-      checkedAt,
-    };
   }
+
+  const finalErr =
+    lastClassified ||
+    new GeminiServiceError({
+      code: 'MODEL_NOT_FOUND',
+      status: 404,
+      model: modelToTest,
+      message: `Không tìm thấy model Gemini khả dụng với API Key hiện tại (HTTP 404).`,
+    });
+
+  return {
+    ok: false,
+    configured: true,
+    model: finalErr.model,
+    modelSource,
+    latencyMs: Date.now() - startedAt,
+    availableFreeModels: availableFreeModels.slice(0, 12),
+    errorCode: finalErr.code,
+    errorStatus: finalErr.status,
+    error: finalErr.message,
+    checkedAt,
+  };
 }
 
 export interface GeminiStructuredCallParams {
@@ -718,37 +1001,60 @@ export interface GeminiStructuredCallParams {
 export async function generateStructuredJson<T>(
   params: GeminiStructuredCallParams
 ): Promise<{ data: T; model: string; latencyMs: number }> {
-  const model = getConfiguredModel();
+  const initialModel = getConfiguredModel();
   const run = async () => {
     const ai = getAiClient();
     const startedAt = Date.now();
-    const interaction = await executeWithRetry(
-      params.operationName,
-      model,
-      () =>
-        ai.interactions.create({
-          model,
-          input: params.input,
-          system_instruction: params.systemInstruction,
-          store: false,
-          generation_config: {
-            thinking_level:
-              params.thinkingLevel || (model === 'gemini-helium' ? 'low' : 'low'),
-          },
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: params.schema,
-          },
-        }),
-      { timeoutMs: params.timeoutMs ?? DEFAULT_TIMEOUT_MS }
-    );
 
-    const text = interaction.output_text;
-    const data = extractJsonFromText<T>(text);
-    const latencyMs = Date.now() - startedAt;
-    console.log(`[Gemini] ${params.operationName} ok in ${latencyMs}ms (model=${model})`);
-    return { data, model, latencyMs };
+    const tryWithModel = async (model: string) => {
+      const text = await runStructuredAttempt(ai, model, params);
+      const data = extractJsonFromText<T>(text);
+      const latencyMs = Date.now() - startedAt;
+      console.log(`[Gemini] ${params.operationName} ok in ${latencyMs}ms (model=${model})`);
+      return { data, model, latencyMs };
+    };
+
+    try {
+      return await tryWithModel(initialModel);
+    } catch (err) {
+      const classified = classifyGeminiError(err, initialModel);
+      if (!isModel404Error(classified)) {
+        throw classified;
+      }
+
+      // Automatic recovery when default/configured model returns 404 on this API key:
+      // Query live Models API and retry with accessible Flash models.
+      let fallbackCandidates: string[] = [];
+      try {
+        const available = await discoverAvailableFlashModels(ai, CONNECTION_TEST_TIMEOUT_MS);
+        fallbackCandidates = available.filter((m) => m !== initialModel).slice(0, 3);
+      } catch {
+        throw classified;
+      }
+
+      if (fallbackCandidates.length === 0) {
+        throw classified;
+      }
+
+      let lastErr: GeminiServiceError = classified;
+      for (const fallbackModel of fallbackCandidates) {
+        try {
+          const result = await tryWithModel(fallbackModel);
+          if (!isModelExplicitlyConfigured()) {
+            discoveredFreeModel = fallbackModel;
+            discoveredAt = Date.now();
+          }
+          return result;
+        } catch (fbErr) {
+          const fbClassified = classifyGeminiError(fbErr, fallbackModel);
+          lastErr = fbClassified;
+          if (!isModel404Error(fbClassified)) {
+            throw fbClassified;
+          }
+        }
+      }
+      throw lastErr;
+    }
   };
 
   if (params.fingerprint) {
@@ -764,32 +1070,56 @@ export async function generatePlainText(params: {
   thinkingLevel?: 'minimal' | 'low' | 'medium' | 'high';
   timeoutMs?: number;
 }): Promise<{ text: string; model: string; latencyMs: number }> {
-  const model = getConfiguredModel();
+  const initialModel = getConfiguredModel();
   const ai = getAiClient();
   const startedAt = Date.now();
-  const interaction = await executeWithRetry(
-    params.operationName,
-    model,
-    () =>
-      ai.interactions.create({
-        model,
-        input: params.input,
-        system_instruction: params.systemInstruction,
-        store: false,
-        generation_config: {
-          thinking_level: params.thinkingLevel || 'low',
-        },
-      }),
-    { timeoutMs: params.timeoutMs ?? DEFAULT_TIMEOUT_MS }
-  );
 
-  const latencyMs = Date.now() - startedAt;
-  console.log(`[Gemini] ${params.operationName} ok in ${latencyMs}ms (model=${model})`);
-  return {
-    text: (interaction.output_text || '').trim(),
-    model,
-    latencyMs,
+  const tryWithModel = async (model: string) => {
+    const text = await runPlainTextAttempt(ai, model, params);
+    const latencyMs = Date.now() - startedAt;
+    console.log(`[Gemini] ${params.operationName} ok in ${latencyMs}ms (model=${model})`);
+    return { text, model, latencyMs };
   };
+
+  try {
+    return await tryWithModel(initialModel);
+  } catch (err) {
+    const classified = classifyGeminiError(err, initialModel);
+    if (!isModel404Error(classified)) {
+      throw classified;
+    }
+
+    let fallbackCandidates: string[] = [];
+    try {
+      const available = await discoverAvailableFlashModels(ai, CONNECTION_TEST_TIMEOUT_MS);
+      fallbackCandidates = available.filter((m) => m !== initialModel).slice(0, 3);
+    } catch {
+      throw classified;
+    }
+
+    if (fallbackCandidates.length === 0) {
+      throw classified;
+    }
+
+    let lastErr: GeminiServiceError = classified;
+    for (const fallbackModel of fallbackCandidates) {
+      try {
+        const result = await tryWithModel(fallbackModel);
+        if (!isModelExplicitlyConfigured()) {
+          discoveredFreeModel = fallbackModel;
+          discoveredAt = Date.now();
+        }
+        return result;
+      } catch (fbErr) {
+        const fbClassified = classifyGeminiError(fbErr, fallbackModel);
+        lastErr = fbClassified;
+        if (!isModel404Error(fbClassified)) {
+          throw fbClassified;
+        }
+      }
+    }
+    throw lastErr;
+  }
 }
 
 // ----- Shared Normalization & Validation Helpers -----

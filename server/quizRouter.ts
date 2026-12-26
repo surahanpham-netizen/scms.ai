@@ -33,11 +33,13 @@ import {
 } from './quizGradingService';
 import {
   classifyGeminiError,
-  generatePlainText,
-  generateStructuredJson,
   redactSecrets,
 } from './geminiService';
-import { verifyMathQuestionAnswer } from '../src/utils/mathVerification';
+import {
+  generateQuizStudentFeedbackText,
+  handleQuizAiGenerate,
+  handleQuizAiGradeEssay,
+} from './geminiHandlers';
 import { shuffleWithSeed } from '../src/utils/quizDistribution';
 import { SEED_CLASSES, SEED_STUDENTS } from '../src/data/seedData';
 
@@ -759,331 +761,8 @@ export function createQuizRouter(): express.Router {
     '/ai/generate',
     requireRole(['TEACHER', 'ADMIN']),
     async (req: AuthedRequest, res: Response) => {
-      try {
-        const {
-          mode = 'full_quiz',
-          subject = 'Toán học',
-          gradeLevel = 6,
-          naturalPrompt = '',
-          missingSlots = [],
-          typeCounts = {},
-          cognitiveDistribution = {},
-          topics = [],
-          existingPrompts = [],
-          totalCount = 5,
-          maxScore = 10,
-        } = (req.body || {}) as {
-          mode: 'fill_missing' | 'full_quiz' | 'prompt';
-          subject?: string;
-          gradeLevel?: number;
-          naturalPrompt?: string;
-          missingSlots?: Array<{
-            topicId: string;
-            topicTitle: string;
-            topicContent?: string;
-            type: QuizQuestionType;
-            cognitiveLevel: QuizCognitiveLevel;
-            count: number;
-          }>;
-          typeCounts?: Partial<Record<QuizQuestionType, number>>;
-          cognitiveDistribution?: Record<string, number>;
-          topics?: Array<{ id: string; title: string; content?: string }>;
-          existingPrompts?: string[];
-          totalCount?: number;
-          maxScore?: number;
-        };
-
-        let targetCount = Math.max(1, Math.min(25, Math.floor(Number(totalCount) || 5)));
-        let directiveBlock = '';
-
-        if (mode === 'fill_missing') {
-          const validSlots = (missingSlots || []).filter((s) => s.count > 0);
-          if (validSlots.length === 0) {
-            res.json({ questions: [], warnings: [], duplicateCount: 0 });
-            return;
-          }
-          targetCount = Math.min(
-            25,
-            validSlots.reduce((s, x) => s + Math.max(0, Math.floor(x.count)), 0)
-          );
-          directiveBlock = `CHẾ ĐỘ 1: BỔ SUNG CHÍNH XÁC CÁC CÂU CÒN THIẾU (tổng ${targetCount} câu):\n${validSlots
-            .map(
-              (s, i) =>
-                `${i + 1}. topicId="${s.topicId}" | Chủ đề="${s.topicTitle}" | Nội dung="${
-                  s.topicContent || s.topicTitle
-                }" | type="${s.type}" | Mức độ="${s.cognitiveLevel}" | SỐ LƯỢNG=${s.count}`
-            )
-            .join('\n')}`;
-        } else if (mode === 'prompt') {
-          if (!naturalPrompt.trim()) {
-            res.status(400).json({ error: 'Vui lòng nhập yêu cầu tạo câu hỏi.' });
-            return;
-          }
-          directiveBlock = `CHẾ ĐỘ 3: TẠO THEO YÊU CẦU TỰ NHIÊN CỦA GIÁO VIÊN:\n"${naturalPrompt.trim().slice(0, 1500)}"\nHãy tạo bám sát số lượng, dạng bài và mức độ mà giáo viên mô tả (mặc định nếu chưa nêu rõ: ${targetCount} câu).`;
-        } else {
-          const typesDesc = Object.entries(typeCounts)
-            .filter(([, v]) => Number(v) > 0)
-            .map(([k, v]) => `${k}: ${v} câu`)
-            .join(', ');
-          const cogDesc = Object.entries(cognitiveDistribution)
-            .filter(([, v]) => Number(v) > 0)
-            .map(([k, v]) => `${k}: ${v}`)
-            .join(', ');
-          const topicDesc = topics
-            .map((t) => `"${t.title}" (topicId="${t.id}"${t.content ? ` - ${t.content}` : ''})`)
-            .join('; ');
-          directiveBlock = `CHẾ ĐỘ 2: TẠO TOÀN BỘ ĐỀ KIỂM TRA (${targetCount} câu):\n- Chủ đề: ${topicDesc || subject}\n- Phân bổ dạng câu hỏi: ${typesDesc || `single_choice: ${targetCount} câu`}\n- Phân bổ mức độ nhận thức: ${cogDesc || 'Cân đối Nhận biết / Thông hiểu / Vận dụng'}`;
-        }
-
-        const avoidDup =
-          Array.isArray(existingPrompts) && existingPrompts.length > 0
-            ? `\nTránh trùng lặp với các câu hỏi đã có: ${existingPrompts
-                .slice(0, 12)
-                .map((p) => `"${String(p).slice(0, 80)}"`)
-                .join('; ')}`
-            : '';
-
-        const prompt = `Hãy biên soạn câu hỏi kiểm tra trực tuyến môn "${subject}" (Khối ${gradeLevel}, GDPT 2018 Việt Nam).
-${directiveBlock}
-${avoidDup}
-
-QUY TẮC BẮT BUỘC:
-1. Chỉ dùng các "type" hợp lệ: single_choice, multiple_choice, true_false, fill_blank, numeric, matching, ordering, short_answer, essay.
-2. Mọi công thức toán học (phân số, hỗn số, lũy thừa, căn thức, phương trình, góc, ký hiệu hình học) PHẢI bọc trong $...$ (ví dụ: $\\frac{2}{3} \\times \\frac{5}{4} = \\frac{5}{6}$).
-3. Quy ước từng dạng:
-   - single_choice: "options" có đúng 4 phương án KHÔNG trùng lặp, KHÔNG có tiền tố A./B./C./D.; "correctIndices": mảng 1 chỉ số 0-based (ví dụ [1]).
-   - multiple_choice: "options" có 4 phương án KHÔNG trùng lặp; "correctIndices": mảng >=2 chỉ số 0-based (ví dụ [0, 2]).
-   - true_false: "statements": mảng 2-4 đối tượng {text, isTrue}.
-   - numeric: "numericAnswer": kết quả số hoặc phân số gọn (ví dụ "5/6" hoặc "2.5").
-   - fill_blank / short_answer: "acceptedAnswers": mảng đáp án ngắn chấp nhận được.
-   - matching: "matchingPairs": mảng 3-4 đối tượng {left, right}.
-   - ordering: "orderingItems": mảng 3-5 chuỗi THEO ĐÚNG THỨ TỰ CHUẨN.
-   - essay: "sampleAnswer" (đáp án mẫu) và "rubric" (tiêu chí chấm điểm).
-4. Mỗi câu bắt buộc có "explanation" chi tiết bằng tiếng Việt.
-5. Kiểm tra lại toàn bộ phép tính toán học trước khi trả về.`;
-
-        const schema = {
-          type: 'array',
-          items: {
-            type: 'object',
-            properties: {
-              topicId: { type: 'string' },
-              topic: { type: 'string' },
-              type: { type: 'string' },
-              cognitiveLevel: { type: 'string' },
-              prompt: { type: 'string' },
-              options: { type: 'array', items: { type: 'string' } },
-              correctIndices: { type: 'array', items: { type: 'number' } },
-              statements: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: { text: { type: 'string' }, isTrue: { type: 'boolean' } },
-                  required: ['text', 'isTrue'],
-                },
-              },
-              numericAnswer: { type: 'string' },
-              acceptedAnswers: { type: 'array', items: { type: 'string' } },
-              matchingPairs: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: { left: { type: 'string' }, right: { type: 'string' } },
-                  required: ['left', 'right'],
-                },
-              },
-              orderingItems: { type: 'array', items: { type: 'string' } },
-              sampleAnswer: { type: 'string' },
-              rubric: { type: 'string' },
-              explanation: { type: 'string' },
-            },
-            required: ['topic', 'type', 'cognitiveLevel', 'prompt', 'explanation'],
-          },
-        };
-
-        const { data: parsed, model, latencyMs } = await generateStructuredJson<unknown[]>({
-          operationName: `quiz-ai-${mode}`,
-          input: prompt,
-          systemInstruction:
-            'Bạn là chuyên gia giáo dục và kiểm định đề thi Việt Nam. Luôn trả về JSON mảng đúng schema, không trùng lặp câu hỏi hay phương án.',
-          schema,
-          thinkingLevel: 'low',
-          timeoutMs: 60_000,
-        });
-
-        const rawList = Array.isArray(parsed) ? parsed : [];
-        const seenPrompts = new Set<string>(existingPrompts.map(normalizePromptKey).filter(Boolean));
-        const warnings: string[] = [];
-        let duplicateCount = 0;
-        let duplicateOptionCount = 0;
-        const draftQuestions: QuizQuestionSnapshot[] = [];
-        const now = new Date().toISOString();
-        const defaultPts = Math.round(((Number(maxScore) || 10) / Math.max(1, rawList.length)) * 4) / 4;
-
-        for (let i = 0; i < rawList.length; i++) {
-          const rec = (rawList[i] && typeof rawList[i] === 'object' ? rawList[i] : {}) as Record<string, unknown>;
-          const promptText = String(rec.prompt || '').trim();
-          if (!promptText) continue;
-
-          const pKey = normalizePromptKey(promptText);
-          if (seenPrompts.has(pKey)) {
-            duplicateCount++;
-            continue;
-          }
-          seenPrompts.add(pKey);
-
-          const rawType = String(rec.type || 'single_choice') as QuizQuestionType;
-          const qType: QuizQuestionType = (
-            [
-              'single_choice',
-              'multiple_choice',
-              'true_false',
-              'fill_blank',
-              'numeric',
-              'matching',
-              'ordering',
-              'short_answer',
-              'essay',
-            ].includes(rawType)
-              ? rawType
-              : 'single_choice'
-          ) as QuizQuestionType;
-
-          const cogRaw = String(rec.cognitiveLevel || 'Thông hiểu');
-          const cognitiveLevel: QuizCognitiveLevel = (
-            ['Nhận biết', 'Thông hiểu', 'Vận dụng', 'Vận dụng cao'].includes(cogRaw)
-              ? cogRaw
-              : 'Thông hiểu'
-          ) as QuizCognitiveLevel;
-
-          const snap: QuizQuestionSnapshot = {
-            id: `qai-${Date.now()}-${i}-${crypto.randomBytes(2).toString('hex')}`,
-            quizId: 'draft',
-            version: 1,
-            orderIndex: draftQuestions.length + 1,
-            type: qType,
-            topicId: rec.topicId ? String(rec.topicId) : undefined,
-            topic: String(rec.topic || topics[0]?.title || subject),
-            cognitiveLevel,
-            prompt: promptText,
-            points: Math.max(0.25, defaultPts),
-            explanation: String(rec.explanation || '').trim(),
-            aiGenerated: true,
-            createdAt: now,
-            updatedAt: now,
-          };
-
-          if (qType === 'single_choice' || qType === 'multiple_choice') {
-            const opts = Array.isArray(rec.options)
-              ? rec.options.map((o) => String(o).replace(/^[A-D][.):]\s*/i, '').trim()).filter(Boolean)
-              : [];
-            const uniqueOptTexts = new Set(opts.map((o) => o.toLowerCase()));
-            if (uniqueOptTexts.size < opts.length) {
-              duplicateOptionCount++;
-              warnings.push(`Câu ${i + 1} có phương án trả lời bị trùng nhau, cần chỉnh sửa trước khi duyệt.`);
-            }
-            if (opts.length < 2) {
-              warnings.push(`Câu ${i + 1} thiếu đủ phương án trả lời.`);
-              continue;
-            }
-            snap.options = opts.slice(0, 6).map((text, idx) => ({
-              id: `opt-${idx + 1}-${crypto.randomBytes(2).toString('hex')}`,
-              text,
-            }));
-            const indices = Array.isArray(rec.correctIndices)
-              ? rec.correctIndices.map(Number).filter((idx) => idx >= 0 && idx < snap.options!.length)
-              : [0];
-            snap.correctOptionIds =
-              indices.length > 0
-                ? Array.from(new Set(indices.map((idx) => snap.options![idx].id)))
-                : [snap.options[0].id];
-            if (qType === 'single_choice') {
-              snap.correctOptionIds = [snap.correctOptionIds[0]];
-            }
-            snap.multiChoiceGrading = qType === 'multiple_choice' ? 'partial' : 'all_or_nothing';
-
-            // Exact rational math verification on single-choice answer text
-            if (qType === 'single_choice') {
-              const ansOpt = snap.options.find((o) => o.id === snap.correctOptionIds?.[0]);
-              if (ansOpt) {
-                const check = verifyMathQuestionAnswer(promptText, ansOpt.text);
-                if (check.checked && (check.hasZeroDenominator || check.isCorrect === false)) {
-                  snap.mathWarning = check.message || 'Kết quả AI cần kiểm tra lại.';
-                  warnings.push(`[Kiểm tra toán học] Câu "${promptText.slice(0, 40)}...": ${snap.mathWarning}`);
-                }
-              }
-            }
-          } else if (qType === 'true_false') {
-            const st = Array.isArray(rec.statements) ? rec.statements : [];
-            snap.statements = st.map((x, sIdx) => {
-              const sRec = (x && typeof x === 'object' ? x : {}) as { text?: string; isTrue?: boolean };
-              return {
-                id: `tf-${sIdx + 1}-${crypto.randomBytes(2).toString('hex')}`,
-                text: String(sRec.text || ''),
-                isTrue: Boolean(sRec.isTrue),
-              };
-            });
-          } else if (qType === 'numeric') {
-            snap.numericAnswer = String(rec.numericAnswer || '').trim();
-            snap.numericTolerance = 0;
-            const check = verifyMathQuestionAnswer(promptText, snap.numericAnswer);
-            if (check.checked && (check.hasZeroDenominator || check.isCorrect === false)) {
-              snap.mathWarning = check.message || 'Kết quả số AI cần đối chiếu lại.';
-              warnings.push(`[Kiểm tra toán học] Câu "${promptText.slice(0, 40)}...": ${snap.mathWarning}`);
-            }
-          } else if (qType === 'fill_blank' || qType === 'short_answer') {
-            snap.acceptedAnswers = Array.isArray(rec.acceptedAnswers)
-              ? rec.acceptedAnswers.map((a) => String(a).trim()).filter(Boolean)
-              : [];
-          } else if (qType === 'matching') {
-            const mp = Array.isArray(rec.matchingPairs) ? rec.matchingPairs : [];
-            snap.matchingPairs = mp.map((x, pIdx) => {
-              const pRec = (x && typeof x === 'object' ? x : {}) as { left?: string; right?: string };
-              return {
-                id: `mp-${pIdx + 1}-${crypto.randomBytes(2).toString('hex')}`,
-                left: String(pRec.left || ''),
-                right: String(pRec.right || ''),
-              };
-            });
-          } else if (qType === 'ordering') {
-            const oi = Array.isArray(rec.orderingItems) ? rec.orderingItems : [];
-            snap.orderingItems = oi.map((txt, oIdx) => ({
-              id: `ord-${oIdx + 1}-${crypto.randomBytes(2).toString('hex')}`,
-              text: String(txt || ''),
-            }));
-            snap.correctOrderIds = snap.orderingItems.map((i) => i.id);
-          } else if (qType === 'essay') {
-            snap.sampleAnswer = String(rec.sampleAnswer || '');
-            snap.rubric = String(rec.rubric || '');
-          }
-
-          draftQuestions.push(snap);
-        }
-
-        if (duplicateCount > 0) {
-          warnings.push(`Đã tự động loại bỏ ${duplicateCount} câu hỏi trùng lặp.`);
-        }
-        if (mode === 'fill_missing' && draftQuestions.length < targetCount) {
-          warnings.push(`AI trả về ${draftQuestions.length}/${targetCount} câu còn thiếu. Giáo viên có thể tạo bổ sung thêm.`);
-        }
-
-        res.json({
-          questions: draftQuestions,
-          model,
-          latencyMs,
-          warnings,
-          duplicateCount,
-          duplicateOptionCount,
-        });
-      } catch (err) {
-        const classified = classifyGeminiError(err);
-        console.error(`[Quiz AI] error (${classified.code}): ${redactSecrets(classified.message)}`);
-        res.status(classified.status).json({
-          error: classified.message,
-          code: classified.code,
-          model: classified.model,
-        });
-      }
+      const result = await handleQuizAiGenerate(req.body);
+      res.status(result.status).json(result.body);
     }
   );
 
@@ -1092,51 +771,8 @@ QUY TẮC BẮT BUỘC:
     '/ai/grade-essay',
     requireRole(['TEACHER', 'ADMIN']),
     async (req: AuthedRequest, res: Response) => {
-      try {
-        const { questionPrompt, rubric, sampleAnswer, studentAnswer, maxPoints } = (req.body || {}) as {
-          questionPrompt?: string;
-          rubric?: string;
-          sampleAnswer?: string;
-          studentAnswer?: string;
-          maxPoints?: number;
-        };
-        const safeMax = Math.max(0.25, Number(maxPoints) || 1);
-        const prompt = `Hãy đánh giá câu trả lời tự luận sau theo thang điểm tối đa ${safeMax} điểm:
-- Đề bài: ${questionPrompt}
-- Đáp án mẫu: ${sampleAnswer || 'Không có'}
-- Tiêu chí (rubric): ${rubric || 'Độ chính xác kiến thức và trình bày mạch lạc'}
-- Bài làm học sinh: ${studentAnswer || '(Trống)'}
-
-Trả về JSON gồm: suggestedScore (số từ 0 đến ${safeMax}), feedback (nhận xét ngắn gọn bằng tiếng Việt mang tính xây dựng).`;
-
-        const { data } = await generateStructuredJson<{
-          suggestedScore: number;
-          feedback: string;
-        }>({
-          operationName: 'quiz-grade-essay',
-          input: prompt,
-          systemInstruction: 'Bạn là giáo viên Việt Nam chấm bài công tâm dựa trên rubric.',
-          schema: {
-            type: 'object',
-            properties: {
-              suggestedScore: { type: 'number' },
-              feedback: { type: 'string' },
-            },
-            required: ['suggestedScore', 'feedback'],
-          },
-          thinkingLevel: 'low',
-          timeoutMs: 30_000,
-        });
-
-        const score = Math.min(safeMax, Math.max(0, Math.round(Number(data?.suggestedScore || 0) * 4) / 4));
-        res.json({
-          suggestedScore: score,
-          feedback: String(data?.feedback || 'Cần giáo viên rà soát thêm.'),
-        });
-      } catch (err) {
-        const classified = classifyGeminiError(err);
-        res.status(classified.status).json({ error: redactSecrets(classified.message) });
-      }
+      const result = await handleQuizAiGradeEssay(req.body);
+      res.status(result.status).json(result.body);
     }
   );
 
@@ -1174,26 +810,28 @@ Trả về JSON gồm: suggestedScore (số từ 0 đến ${safeMax}), feedback 
         })
         .join('\n');
 
-      const prompt = `Học sinh ${result.studentName} vừa hoàn thành bài kiểm tra "${quiz?.title || 'Quiz'}" đạt ${result.totalScore}/${result.maxScore} điểm (đúng ${result.correctCount}, sai ${result.wrongCount}, bỏ trống ${result.blankCount}).
-Các câu sai/bỏ trống tiêu biểu:
-${wrongSummary || 'Không có câu sai!'}
-Chủ đề cần củng cố: ${result.weakTopics.join(', ') || 'Không có'}.
-
-Hãy viết một nhận xét khích lệ ngắn gọn (4-6 câu bằng tiếng Việt), chỉ rõ kiến thức cần ôn tập và gợi ý cách luyện tập cụ thể.`;
-
-      const { text } = await generatePlainText({
-        operationName: 'quiz-student-feedback',
-        input: prompt,
-        systemInstruction: 'Bạn là trợ lý học tập thân thiện, súc tích bằng tiếng Việt.',
-        timeoutMs: 25_000,
+      const { feedback, model } = await generateQuizStudentFeedbackText({
+        studentName: result.studentName,
+        quizTitle: quiz?.title || 'Quiz',
+        totalScore: result.totalScore,
+        maxScore: result.maxScore,
+        correctCount: result.correctCount,
+        wrongCount: result.wrongCount,
+        blankCount: result.blankCount,
+        weakTopics: result.weakTopics,
+        wrongSummary,
       });
 
-      result.aiReviewFeedback = text.trim();
+      result.aiReviewFeedback = feedback;
       saveQuizDb(db);
-      res.json({ feedback: result.aiReviewFeedback });
+      res.json({ feedback: result.aiReviewFeedback, model });
     } catch (err) {
       const classified = classifyGeminiError(err);
-      res.status(classified.status).json({ error: redactSecrets(classified.message) });
+      res.status(classified.status).json({
+        error: redactSecrets(classified.message),
+        code: classified.code,
+        model: classified.model,
+      });
     }
   });
 

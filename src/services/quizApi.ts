@@ -33,8 +33,36 @@ export class QuizApiError extends Error {
 let quizMemoryToken: string | null = null;
 let quizMemoryUserId: string | null = null;
 
+async function parseQuizJson(resp: Response, url: string): Promise<Record<string, unknown>> {
+  const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+  const isJson = contentType.includes('application/json');
+  const rawText = await resp.text().catch(() => '');
+  let parsed: Record<string, unknown> = {};
+  if (rawText.trim()) {
+    try {
+      const json = JSON.parse(rawText);
+      if (json && typeof json === 'object') {
+        parsed = json as Record<string, unknown>;
+      }
+    } catch {
+      // non-JSON body
+    }
+  }
+  const looksLikeHtml = !isJson && /^\s*</.test(rawText);
+  if ((resp.status === 404 && (looksLikeHtml || parsed.code === 'ENDPOINT_NOT_FOUND' || !parsed.code)) || (resp.ok && looksLikeHtml)) {
+    throw new QuizApiError(
+      typeof parsed.error === 'string' && parsed.error.trim()
+        ? parsed.error
+        : `API endpoint "${url}" không tồn tại (HTTP 404 – ENDPOINT_NOT_FOUND). Kiểm tra cấu hình Netlify Functions / netlify.toml.`,
+      404,
+      'ENDPOINT_NOT_FOUND'
+    );
+  }
+  return parsed;
+}
+
 async function ensureToken(user: User | null): Promise<string> {
-  if (!user) throw new QuizApiError('Vui lòng đăng nhập để tiếp tục.', 401);
+  if (!user) throw new QuizApiError('Vui lòng đăng nhập để tiếp tục.', 401, 'UNAUTHORIZED');
   if (quizMemoryToken && quizMemoryUserId === user.id) return quizMemoryToken;
 
   const resp = await fetch('/api/auth/session', {
@@ -42,9 +70,13 @@ async function ensureToken(user: User | null): Promise<string> {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ userId: user.id, email: user.email, name: user.name }),
   });
-  const data = await resp.json().catch(() => ({}));
+  const data = await parseQuizJson(resp, '/api/auth/session');
   if (!resp.ok || !data?.token) {
-    throw new QuizApiError(data?.error || 'Không thể xác thực phiên làm việc.', resp.status);
+    throw new QuizApiError(
+      typeof data?.error === 'string' ? data.error : 'Không thể xác thực phiên làm việc.',
+      resp.status,
+      typeof data?.code === 'string' ? data.code : undefined
+    );
   }
   quizMemoryToken = String(data.token);
   quizMemoryUserId = user.id;
@@ -89,12 +121,14 @@ async function apiRequest<T>(
     });
   }
 
-  const data = await resp.json().catch(() => ({}));
+  const data = await parseQuizJson(resp, url);
   if (!resp.ok) {
     throw new QuizApiError(
-      data?.error || `Yêu cầu thất bại (HTTP ${resp.status}).`,
+      typeof data?.error === 'string' && data.error.trim()
+        ? data.error
+        : `Yêu cầu thất bại (HTTP ${resp.status}).`,
       resp.status,
-      data?.code,
+      typeof data?.code === 'string' ? data.code : undefined,
       { locked: Boolean(data?.locked), timedOut: Boolean(data?.timedOut) }
     );
   }
